@@ -192,10 +192,14 @@ jobs:
           fi
           version="${RELEASE_TAG#v}"
 
+          # Pull on its own, so a pull error is never read as "package not found" below.
+          crane=gcr.io/go-containerregistry/crane:v0.22.1
+          docker pull --quiet "$crane" > /dev/null
+
           # A package that does not exist yet (first release) has no tags.
           if ! tags=$(docker run --rm \
                 -e DOCKER_CONFIG=/docker -v "$HOME/.docker/config.json:/docker/config.json:ro" \
-                gcr.io/go-containerregistry/crane:v0.20.2 ls "$IMAGE" 2> "$RUNNER_TEMP/crane.err"); then
+                "$crane" ls "$IMAGE" 2> "$RUNNER_TEMP/crane.err"); then
             if grep -qE 'NAME_UNKNOWN|404' "$RUNNER_TEMP/crane.err"; then
               tags=""
             else
