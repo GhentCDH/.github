@@ -37,7 +37,7 @@ jobs:
 
 Packages published from a private repository are private. To pull them, a server needs `docker login ghcr.io` with a classic personal access token with the `read:packages` scope (GHCR does not accept fine-grained tokens).
 
-The build cache goes to a separate package, `ghcr.io/<image>-buildcache`, so the image package only lists real images. It gets the visibility of the repository. For a private repository, it counts toward the package storage of the plan.
+There is no build cache: every build starts from scratch. Rebuilds then always install current OS packages, and no cache artifacts show up next to the image.
 
 ## Inputs
 
@@ -81,7 +81,7 @@ A rebuild changes the image but not the code, so it keeps the version `X.Y.Z` an
 
 ## Scheduled rebuilds
 
-A release image gets old even when its code does not change: the base image and the OS packages get security fixes after the build. A `schedule` trigger rebuilds the latest release tag `vX.Y.Z` with a fresh base image and **without the build cache** (otherwise `RUN apt-get install` reuses the old layer), and pushes it as the next build revision. The code is the same; the digest is new.
+A release image gets old even when its code does not change: the base image and the OS packages get security fixes after the build. A `schedule` trigger rebuilds the latest release tag `vX.Y.Z` from scratch with a fresh base image, so `RUN apt-get install` gets the current packages, and pushes it as the next build revision. The code is the same; the digest is new.
 
 - Pre-release tags (`v1.2.3-rc.1`) are never rebuilt.
 - Custom `tags` and `flavor` inputs are ignored in rebuild mode.

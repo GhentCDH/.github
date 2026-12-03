@@ -24,7 +24,7 @@
 #   version tag v1.2.3  -> 1.2.3-r1, 1.2.3, 1.2, 1 and latest (no latest and no -rN for pre-releases)
 #   push to a branch    -> the branch name
 #   pull request        -> pr-<number>
-#   schedule            -> the latest release vX.Y.Z again, rebuilt without cache, as the next -rN
+#   schedule            -> the latest release vX.Y.Z again, rebuilt from scratch, as the next -rN
 # Set `push: false` to only build, e.g. `push: ${{ github.event_name != 'pull_request' }}`
 # for a build check on pull requests.
 #
@@ -37,7 +37,7 @@
 #
 # Rebuild mode (on a `schedule` event, a `workflow_dispatch` with input
 # `rebuild` = true, or with `rebuild: true`): check out the latest release tag
-# vX.Y.Z, build it without cache and with a fresh base image, and push it again
+# vX.Y.Z, build it with a fresh base image, and push it again
 # as X.Y.Z, X.Y, X and latest. Same code, new digest with current OS packages.
 # Custom `tags` and `flavor` are ignored in this mode.
 #
@@ -50,9 +50,9 @@
 # server needs `docker login ghcr.io` with a classic personal access token with
 # the read:packages scope (GHCR does not accept fine-grained tokens).
 #
-# The build cache is kept in the registry as a separate package
-# <image>-buildcache, so every run (tags, branches, pull requests) can reuse it
-# and the image package only lists real images.
+# There is no build cache: every build starts from scratch. Rebuilds then
+# always install current OS packages, and no cache artifacts show up next to
+# the image.
 #
 # The provenance contains the build arguments: never pass secrets as build-args.
 name: GHCR publish
@@ -110,7 +110,7 @@ on:
         type: boolean
         default: true
       rebuild:
-        description: Rebuild the latest release tag without cache (always on for schedule events)
+        description: Rebuild the latest release tag (always on for schedule events)
         required: false
         type: boolean
         default: false
@@ -141,7 +141,6 @@ jobs:
       # (from the Actions tab, or the command Auto shows) also counts.
       REBUILD: ${{ inputs.rebuild || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.rebuild == 'true') }}
       IMAGE: ghcr.io/${{ inputs.image }}
-      CACHE: ghcr.io/${{ inputs.image }}-buildcache:latest
     outputs:
       tags: ${{ steps.meta.outputs.tags }}
       digest: ${{ steps.build.outputs.digest }}
@@ -172,7 +171,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Also when only building: reading the cache of a private package needs a login.
+      # Also when only building: the Dockerfile can use private ghcr.io images.
       - name: Login to GitHub Container Registry
         uses: docker/login-action@v3
         with:
@@ -265,12 +264,6 @@ jobs:
           provenance: mode=max
           sbom: true
           pull: true
-          # Rebuild mode skips the cache, so `RUN apt-get install` really runs again,
-          # and writes a fresh cache for the next normal build.
-          no-cache: ${{ env.REBUILD == 'true' }}
-          cache-from: type=registry,ref=${{ env.CACHE }}
-          # ignore-error: pull requests from forks get a read-only token and cannot write the cache
-          cache-to: type=registry,ref=${{ env.CACHE }},mode=max,ignore-error=true
 
       # Grype, not Trivy: it also sees runtimes the base image compiles from source
       # (PHP, Python, Node in the official images). Only CVEs with a fix are listed.
