@@ -50,8 +50,9 @@
 # server needs `docker login ghcr.io` with a classic personal access token with
 # the read:packages scope (GHCR does not accept fine-grained tokens).
 #
-# The build cache is kept in the registry as <image>:buildcache, so every run
-# (tags, branches, pull requests) can reuse it.
+# The build cache is kept in the registry as a separate package
+# <image>-buildcache, so every run (tags, branches, pull requests) can reuse it
+# and the image package only lists real images.
 #
 # The provenance contains the build arguments: never pass secrets as build-args.
 name: GHCR publish
@@ -140,6 +141,7 @@ jobs:
       # (from the Actions tab, or the command Auto shows) also counts.
       REBUILD: ${{ inputs.rebuild || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.rebuild == 'true') }}
       IMAGE: ghcr.io/${{ inputs.image }}
+      CACHE: ghcr.io/${{ inputs.image }}-buildcache:latest
     outputs:
       tags: ${{ steps.meta.outputs.tags }}
       digest: ${{ steps.build.outputs.digest }}
@@ -266,9 +268,9 @@ jobs:
           # Rebuild mode skips the cache, so `RUN apt-get install` really runs again,
           # and writes a fresh cache for the next normal build.
           no-cache: ${{ env.REBUILD == 'true' }}
-          cache-from: type=registry,ref=${{ env.IMAGE }}:buildcache
+          cache-from: type=registry,ref=${{ env.CACHE }}
           # ignore-error: pull requests from forks get a read-only token and cannot write the cache
-          cache-to: type=registry,ref=${{ env.IMAGE }}:buildcache,mode=max,ignore-error=true
+          cache-to: type=registry,ref=${{ env.CACHE }},mode=max,ignore-error=true
 
       # Grype, not Trivy: it also sees runtimes the base image compiles from source
       # (PHP, Python, Node in the official images). Only CVEs with a fix are listed.

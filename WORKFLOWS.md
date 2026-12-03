@@ -37,6 +37,8 @@ jobs:
 
 Packages published from a private repository are private. To pull them, a server needs `docker login ghcr.io` with a classic personal access token with the `read:packages` scope (GHCR does not accept fine-grained tokens).
 
+The build cache goes to a separate package, `ghcr.io/<image>-buildcache`, so the image package only lists real images. It gets the visibility of the repository. For a private repository, it counts toward the package storage of the plan.
+
 ## Inputs
 
 | Input | Default | |
