@@ -1,8 +1,13 @@
 # Reusable workflow: build a Docker image and publish it to the GitHub
-# Container Registry (ghcr.io). Same inputs as dockerhub-publish.yaml, so a
-# project can switch between the two by changing `uses:`.
+# Container Registry (ghcr.io).
 #
 # Caller example:
+#
+#   on:
+#     push:
+#       tags: ['v*']
+#     schedule:
+#       - cron: '0 4 * * 1'   # weekly rebuild of the latest release
 #
 #   jobs:
 #     publish:
@@ -16,18 +21,40 @@
 # No secrets are needed: the workflow logs in with the caller's GITHUB_TOKEN.
 #
 # Which images get published depends on when the caller runs this workflow:
-#   version tag v1.2.3  -> 1.2.3, 1.2, 1 and latest (no latest for pre-releases)
+#   version tag v1.2.3  -> 1.2.3-r1, 1.2.3, 1.2, 1 and latest (no latest and no -rN for pre-releases)
 #   push to a branch    -> the branch name
 #   pull request        -> pr-<number>
+#   schedule            -> the latest release vX.Y.Z again, rebuilt from scratch, as the next -rN
 # Set `push: false` to only build, e.g. `push: ${{ github.event_name != 'pull_request' }}`
 # for a build check on pull requests.
+#
+# Every published image gets:
+#   - SLSA provenance (mode=max): base image ref and digest, Dockerfile, commit
+#   - an SPDX SBOM attestation
+#   - OCI labels from docker/metadata-action (source repo, revision, version)
+#   - a Grype report of the vulnerabilities with a fix in the job summary,
+#     highest risk first (report only, the build never fails on it)
+#
+# Rebuild mode (on a `schedule` event, a `workflow_dispatch` with input
+# `rebuild` = true, or with `rebuild: true`): check out the latest release tag
+# vX.Y.Z, build it with a fresh base image, and push it again
+# as X.Y.Z, X.Y, X and latest. Same code, new digest with current OS packages.
+# Custom `tags` and `flavor` are ignored in this mode.
+#
+# Build revisions: every pushed build of a release vX.Y.Z also gets an immutable
+# tag X.Y.Z-rN. The release build is r1 and every rebuild adds one. N comes from
+# the tags already in the registry, so git history only holds the vX.Y.Z tags.
+# The label org.opencontainers.image.version holds the SemVer form X.Y.Z+N.
 #
 # Packages published from a private repository are private: to pull them, a
 # server needs `docker login ghcr.io` with a classic personal access token with
 # the read:packages scope (GHCR does not accept fine-grained tokens).
 #
-# The build cache is kept in the registry as <image>:buildcache, so every run
-# (tags, branches, pull requests) can reuse it.
+# There is no build cache: every build starts from scratch. Rebuilds then
+# always install current OS packages, and no cache artifacts show up next to
+# the image.
+#
+# The provenance contains the build arguments: never pass secrets as build-args.
 name: GHCR publish
 
 on:
@@ -68,7 +95,7 @@ on:
         type: string
         default: ''
       build-args:
-        description: Build arguments (one NAME=value per line)
+        description: Build arguments (one NAME=value per line). Visible in the provenance, so no secrets.
         required: false
         type: string
         default: ''
@@ -82,6 +109,11 @@ on:
         required: false
         type: boolean
         default: true
+      rebuild:
+        description: Rebuild the latest release tag (always on for schedule events)
+        required: false
+        type: boolean
+        default: false
     outputs:
       tags:
         description: The image tags
@@ -96,12 +128,41 @@ jobs:
     permissions:
       contents: read
       packages: write
+    # Release builds and rebuilds of one image run one at a time, so two runs
+    # cannot pick the same revision N. Other runs get a group of their own.
+    concurrency:
+      group: >-
+        ${{ inputs.push && (github.ref_type == 'tag' || inputs.rebuild || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.rebuild == 'true'))
+          && format('ghcr-publish-{0}', inputs.image)
+          || format('ghcr-publish-{0}', github.run_id) }}
+      cancel-in-progress: false
+    env:
+      # github.event is the caller's event: a workflow_dispatch with input rebuild=true
+      # (from the Actions tab, or the command Auto shows) also counts.
+      REBUILD: ${{ inputs.rebuild || github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && github.event.inputs.rebuild == 'true') }}
+      IMAGE: ghcr.io/${{ inputs.image }}
     outputs:
       tags: ${{ steps.meta.outputs.tags }}
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ env.REBUILD == 'true' && '0' || '1' }}
+
+      - name: Find latest release
+        id: release
+        if: env.REBUILD == 'true'
+        run: |
+          tag=$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+          if [ -z "$tag" ]; then
+            echo "::error::Rebuild needs a release tag vX.Y.Z, found none."
+            exit 1
+          fi
+          git checkout --quiet "$tag"
+          echo "Rebuilding $tag ($(git rev-parse HEAD))"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
         if: inputs.platforms != 'linux/amd64'
@@ -110,13 +171,70 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      # Also when only building: the Dockerfile can use private ghcr.io images.
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Only for pushed builds of a release vX.Y.Z (a tag push or a rebuild).
+      # Branches, pull requests and pre-releases get no revision tag.
+      - name: Find build revision
+        id: revision
+        if: inputs.push
+        env:
+          RELEASE_TAG: ${{ env.REBUILD == 'true' && steps.release.outputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
+        run: |
+          if ! [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Not a release vX.Y.Z, no revision tag."
+            exit 0
+          fi
+          version="${RELEASE_TAG#v}"
+
+          # Pull on its own, so a pull error is never read as "package not found" below.
+          crane=gcr.io/go-containerregistry/crane:v0.22.1
+          docker pull --quiet "$crane" > /dev/null
+
+          # A package that does not exist yet (first release) has no tags.
+          if ! tags=$(docker run --rm \
+                -e DOCKER_CONFIG=/docker -v "$HOME/.docker/config.json:/docker/config.json:ro" \
+                "$crane" ls "$IMAGE" 2> "$RUNNER_TEMP/crane.err"); then
+            if grep -qE 'NAME_UNKNOWN|404' "$RUNNER_TEMP/crane.err"; then
+              tags=""
+            else
+              cat "$RUNNER_TEMP/crane.err"
+              echo "::error::Cannot list the tags of $IMAGE to find the build revision."
+              exit 1
+            fi
+          fi
+
+          last=$(printf '%s\n' "$tags" | sed -nE "s/^${version//./\\.}-r([0-9]+)$/\1/p" | sort -n | tail -n1)
+          next=$(( ${last:-0} + 1 ))
+          echo "Build revision: $version-r$next"
+          echo "tag=$version-r$next" >> "$GITHUB_OUTPUT"
+          echo "semver=$version+$next" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/${{ inputs.image }}
-          tags: ${{ inputs.tags }}
-          flavor: ${{ inputs.flavor }}
+          images: ${{ env.IMAGE }}
+          tags: |
+            ${{ env.REBUILD != 'true' && inputs.tags || '' }}
+            ${{ env.REBUILD == 'true' && format('type=semver,pattern={{{{version}}}},value={0}', steps.release.outputs.tag) || '' }}
+            ${{ env.REBUILD == 'true' && format('type=semver,pattern={{{{major}}}}.{{{{minor}}}},value={0}', steps.release.outputs.tag) || '' }}
+            ${{ env.REBUILD == 'true' && format('type=semver,pattern={{{{major}}}},value={0}', steps.release.outputs.tag) || '' }}
+            ${{ env.REBUILD == 'true' && 'type=raw,value=latest' || '' }}
+            ${{ steps.revision.outputs.tag && format('type=raw,value={0}', steps.revision.outputs.tag) || '' }}
+          flavor: ${{ env.REBUILD == 'true' && 'latest=false' || inputs.flavor }}
+          # workflow: the caller's workflow (owner/repo/path@ref), so Auto can show the rebuild command for an image.
+          # revision: in rebuild mode the workflow runs on the default branch, but the image is built from the release tag.
+          labels: |
+            org.ghentcdh.image.workflow=${{ github.workflow_ref }}
+            ${{ env.REBUILD == 'true' && format('org.opencontainers.image.revision={0}', steps.release.outputs.sha) || '' }}
+            ${{ steps.revision.outputs.semver && format('org.opencontainers.image.version={0}', steps.revision.outputs.semver) || '' }}
 
       - name: Check image tags
         if: inputs.push
@@ -131,14 +249,6 @@ jobs:
           echo "Publishing:"
           echo "$TAGS"
 
-      # Also when only building: reading the cache of a private package needs a login.
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Build and push
         id: build
         uses: docker/build-push-action@v6
@@ -151,6 +261,65 @@ jobs:
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=registry,ref=ghcr.io/${{ inputs.image }}:buildcache
-          # ignore-error: pull requests from forks get a read-only token and cannot write the cache
-          cache-to: type=registry,ref=ghcr.io/${{ inputs.image }}:buildcache,mode=max,ignore-error=true
+          provenance: mode=max
+          sbom: true
+          pull: true
+
+      # Grype, not Trivy: it also sees runtimes the base image compiles from source
+      # (PHP, Python, Node in the official images). Only CVEs with a fix are listed.
+      - name: Scan for vulnerabilities
+        if: inputs.push
+        continue-on-error: true
+        env:
+          REF: ${{ env.IMAGE }}@${{ steps.build.outputs.digest }}
+        run: |
+          docker run --rm \
+            -e DOCKER_CONFIG=/docker -v "$HOME/.docker/config.json:/docker/config.json:ro" \
+            -v "$RUNNER_TEMP:/out" \
+            anchore/grype:v0.122.1 "registry:$REF" \
+              --only-fixed --quiet --output json --file /out/grype.json
+
+          # One row per CVE (php-cli and php-fpm are one PHP), highest risk first.
+          # category: "app" for a language package from a lockfile, "system" for a distro
+          # package or runtime. By package type only: Auto also uses the layers, so a
+          # language package that the base image ships (the npm in node) is "system" there.
+          jq '[.matches[] | {
+                id: .vulnerability.id,
+                severity: .vulnerability.severity,
+                risk: (.vulnerability.risk // 0),
+                kev: ((.vulnerability.knownExploited // []) | length > 0),
+                pkg: .artifact.name,
+                category: (if (.artifact.type | IN("deb", "rpm", "apk", "binary")) then "system" else "app" end),
+                installed: .artifact.version,
+                fixed: ((.vulnerability.fix.versions // []) | join(", ")),
+                url: (.vulnerability.dataSource // "")
+              }]
+              | group_by(.id)
+              | map(.[0] + {pkgs: (map(.pkg) | unique | join(", "))})
+              | sort_by(-.risk)' "$RUNNER_TEMP/grype.json" > "$RUNNER_TEMP/rows.json"
+
+          count=$(jq length "$RUNNER_TEMP/rows.json")
+          kev=$(jq '[.[] | select(.kev)] | length' "$RUNNER_TEMP/rows.json")
+          system=$(jq '[.[] | select(.category == "system")] | length' "$RUNNER_TEMP/rows.json")
+          app=$((count - system))
+          {
+            echo "## Fixable vulnerabilities"
+            echo
+            echo "\`$REF\`"
+            echo
+            if [ "$count" -eq 0 ]; then
+              echo "None."
+            else
+              echo "**$count CVEs with a fix, $kev known exploited:** $system in system packages (base image and OS), $app in app dependencies (lockfiles)."
+              echo
+              echo "| Risk | Known exploited | Severity | CVE | Packages | In | Installed | Fixed in |"
+              echo "|---|---|---|---|---|---|---|---|"
+              jq -r '.[:30][] |
+                "| \(.risk * 10 | round / 10) | \(if .kev then "yes" else "" end) | \(.severity) | \(if .url != "" then "[\(.id)](\(.url))" else .id end) | \(.pkgs) | \(.category) | \(.installed) | \(.fixed) |"' \
+                "$RUNNER_TEMP/rows.json"
+              if [ "$count" -gt 30 ]; then
+                echo
+                echo "And $((count - 30)) more with a lower risk."
+              fi
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
