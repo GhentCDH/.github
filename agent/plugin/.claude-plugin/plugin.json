@@ -1,7 +1,7 @@
 {
   "name": "workflows",
-  "description": "Use GhentCDH's shared GitHub Actions workflows (Docker image build and publish to GHCR or Docker Hub) when setting up CI for a project.",
+  "description": "Use GhentCDH's shared GitHub Actions workflows (Docker image build and publish to GHCR or Docker Hub) when setting up CI for a project, and manage DNS records in GhentCDH's Hetzner DNS zones.",
   "author": { "name": "GhentCDH" },
   "repository": "https://github.com/GhentCDH/.github",
-  "keywords": ["github-actions", "ci", "docker", "ghcr", "dockerhub"]
+  "keywords": ["github-actions", "ci", "docker", "ghcr", "dockerhub", "dns", "hetzner"]
 }

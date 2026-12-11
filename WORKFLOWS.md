@@ -83,6 +83,11 @@ managed settings in the claude.ai admin console:
 "enabledPlugins": { "workflows@ghentcdh": true }
 ```
 
+The plugin also has a `hetzner-dns` skill to create, change or delete DNS
+records in GhentCDH's Hetzner DNS zones (ghentcdh.be and the project domains).
+It needs the `HETZNER_DOMAIN_GHENTCDH_API_TOKEN` environment variable; the
+token is in Vault (https://vault.ghentcdh.ugent.be).
+
 Manual install: `/plugin marketplace add GhentCDH/.github`, then
 `/plugin install workflows@ghentcdh`.
 
